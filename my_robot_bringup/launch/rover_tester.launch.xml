@@ -1,0 +1,74 @@
+<launch>
+  <arg name="map_path" default="/home/mohiyuddin/map_nav2"/>
+  <arg name="params_file" default= "$(find-pkg-share my_robot_bringup)/config/nav2_params.yaml"/>
+  <!-- Existing normal map server -->
+  <node pkg="nav2_map_server" exec="map_server" name="map_server">
+    <param name="yaml_filename" value="$(var map_path)/chaos_warehouse_map.yaml"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <!-- NEW: second map_server instance, loading the speed mask instead -->
+  <node pkg="nav2_map_server" exec="map_server" name="speed_filter_mask_server">
+    <param name="yaml_filename" value="$(var map_path)/speed_mask.yaml"/>
+    <param name="topic_name" value="speed_filter_mask"/>
+    <param name="frame_id" value="map"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <!-- NEW: costmap filter info server, publishes the base/multiplier formula -->
+  <node pkg="nav2_map_server" exec="costmap_filter_info_server" name="speed_costmap_filter_info_server">
+    <param name="filter_info_topic" value="speed_costmap_filter_info"/>
+    <param name="mask_topic" value="speed_filter_mask"/>
+    <param name="type" value="1"/>
+    <param name="base" value="100.0"/>
+    <param name="multiplier" value="-1.0"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <!-- Your existing servers -->
+  <node pkg="nav2_planner" exec="planner_server" name="planner_server">
+    <param from="$(var params_file)"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <node pkg="nav2_controller" exec="controller_server" name="controller_server">
+    <param from="$(var params_file)"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <node pkg="nav2_bt_navigator" exec="bt_navigator" name="bt_navigator">
+    <param from="$(var params_file)"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <node pkg="nav2_amcl" exec="amcl" name="amcl">
+    <param from="$(var params_file)"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+  <!-- ... behavior_server, waypoint_follower, amcl, etc, same as before ... -->
+   <node pkg="nav2_behaviors" exec="behavior_server" name="behavior_server">
+    <param from="$(var params_file)"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+
+  <node pkg="nav2_waypoint_follower" exec="waypoint_follower" name="waypoint_follower">
+    <param from="$(var params_file)"/>
+    <param name="use_sim_time" value="true"/>
+  </node>
+  <!-- Lifecycle manager MUST list the two new nodes -->
+  <node pkg="nav2_lifecycle_manager" exec="lifecycle_manager" name="lifecycle_manager_navigation">
+    <param name="autostart" value="true"/>
+    <param name="node_names" value="[
+      map_server,
+      speed_filter_mask_server,
+      speed_costmap_filter_info_server,
+      amcl,
+      controller_server,
+      planner_server,
+      behavior_server,
+      bt_navigator,
+      waypoint_follower
+    ]"/>
+  </node>
+
+</launch>

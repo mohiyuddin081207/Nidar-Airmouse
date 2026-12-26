@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+<xacro:macro name="wheel_link" params="prefix">
+<link name="${prefix}_link">
+<visual>
+<geometry>
+<cylinder radius="${wheel_radius}" length="${wheel_length}" />
+</geometry>
+<origin xyz="0 0 0" rpy="${pi / 2.0} 0 0" />
+
+</visual>
+<xacro:cylinder_inertia m="1.0" r="${wheel_radius}" l="${wheel_length}" o_xyz="0 0 0"
+o_rpy="${pi / 2.0} 0 0" />
+<collision>
+<geometry>
+<sphere radius="${wheel_radius}" />
+</geometry>
+<origin xyz="0 0 0" rpy="0 0 0" />
+</collision>
+</link>
+</xacro:macro>
+
+
+<link name="body">
+<visual>
+<geometry>
+<box size="0.1 0.1 0.1"/>
+</geometry>
+<material name="red"/>
+<origin xyz="0 0 0" rpy="0 0 0" />
+</visual>
+</link>
+
+<xacro:wheel_link prefix="top_left"/>
+<xacro:wheel_link prefix="top_right"/>
+<xacro:wheel_link prefix="mid_left"/>
+<xacro:wheel_link prefix="mid_right"/>
+<xacro:wheel_link prefix="bottom_left"/>
+<xacro:wheel_link prefix="bottom_right"/>
+
+<joint name="body_top_left_joint" type="continuous">
+<parent link="base_link" />
+<child link="top_right_wheel_link" />
+<origin xyz="0 0 0" rpy="0 0 0"/>
+<axis xyz ="0 1 0"/>
+</joint>
+</robot>

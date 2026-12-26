@@ -1,0 +1,24 @@
+<?xml version="1.0" ?>
+<sdf version="1.6">
+  <model name="black_line">
+    <static>true</static>
+    <link name="link">
+      <visual name="visual">
+        <geometry>
+          <box>
+            <size>3 0.1 0.01</size> <!-- 3m long, 0.1m wide, 1cm thick -->
+          </box>
+        </geometry>
+        <material>
+          <ambient>0 0 0 1</ambient>
+          <diffuse>0 0 0 1</diffuse>
+        </material>
+        <pose>0 0 0.005 0 0 0</pose>
+      </visual>
+    </link>
+  </model>
+</sdf>
+
+
+
+#$(find-pkg-share my_robot_description)/world/my_world.sdf

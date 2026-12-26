@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<robot name="twisted_sensor">
+
+  <link name="base1_link">
+    <visual>
+      <geometry>
+        <box size="0.3 0.3 0.05"/>
+      </geometry>
+    </visual>
+  </link>
+
+  <link name="camera_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 1.57 0"/>
+      <geometry>
+        <cylinder length="0.05" radius="0.02"/>
+      </geometry>
+    </visual>
+  </link>
+
+  <joint name="camera_joint" type="fixed">
+    <parent link="base1_link"/>
+    <child link="camera_link"/>
+    <origin xyz="0 -0.05 -0.05" rpy="0 0 0"/>
+  </joint>
+
+</robot>

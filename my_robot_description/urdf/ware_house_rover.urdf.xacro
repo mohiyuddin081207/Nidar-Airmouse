@@ -1,0 +1,471 @@
+<?xml version="1.0"?>
+
+<robot name ="ware_house_rover" xmlns:xacro="http://www.ros.org/wiki/xacro">
+ 
+
+<xacro:property name="base_length" value="0.6"/>
+
+<xacro:property name="base_height" value="0.4"/>
+
+<xacro:property name="base_width" value="0.4"/>
+
+<xacro:property name="phi" value="3.14"/>
+
+<material name="grey">
+
+<color rgba="0.8 0.7 0.7 1"/>
+
+</material>
+
+
+<xacro:macro name="wheel_link" params="prefix r l m o_xyz o_rpy">
+
+<link name="${prefix}_link">
+
+<visual>
+
+
+<geometry>
+
+<cylinder radius="${r}" length ="${l}" />
+
+</geometry>
+
+<origin xyz="${o_xyz}" rpy="${o_rpy}"/>
+
+
+</visual>
+
+
+<inertial>
+
+<mass value="${m}" />
+
+<origin xyz="${o_xyz}" rpy="${o_rpy}"/>
+
+<inertia ixx="${(m/12) * (3*r*r + l*l)}" ixy="0" ixz="0"
+
+iyy="${(m/12) * (3*r*r + l*l)}" iyz="0"
+
+izz="${(m/2) * (r*r)}" />
+
+</inertial>
+
+
+<collision>
+
+<geometry>
+
+<cylinder radius="${r}" length="${l}" />
+
+</geometry>
+
+<origin xyz="${o_xyz}" rpy="${o_rpy}" />
+
+</collision>
+
+
+
+</link>
+
+</xacro:macro>
+
+
+
+<xacro:macro name="body_link" params="prefix l w h m o_xyz o_rpy">
+
+<link name="${prefix}_link">
+
+<visual>
+
+
+<geometry>
+
+<box size="${l} ${w} ${h}" />
+
+</geometry>
+
+<origin xyz="${o_xyz}" rpy="${o_rpy}"/>
+
+<material name="grey"/>
+
+</visual>
+
+
+<inertial>
+
+<mass value="${m}" />
+
+<origin xyz="${o_xyz}" rpy="${o_rpy}" />
+
+<inertia ixx="${(m/12) * (h*h + w*w)}" ixy="0" ixz="0"
+
+iyy="${(m/12) * (l*l + h*h)}" iyz="0"
+
+izz="${(m/12) * (l*l + w*w)}" />
+
+</inertial>
+
+
+<collision>
+
+<geometry>
+
+<box size="${l} ${w} ${h}" />
+
+</geometry>
+
+<origin xyz="${o_xyz}" rpy="${o_rpy}" />
+
+</collision>
+
+
+</link>
+
+</xacro:macro>
+
+
+
+
+<link name="base_link"/>
+
+<xacro:wheel_link prefix="front_right" r="0.1" l="0.025" m="0.25" o_xyz="0 0.05 0" o_rpy="1.57 0 0" />
+
+<xacro:wheel_link prefix="front_left" r="0.1" l="0.025" m="0.25" o_xyz="0 -0.05 0" o_rpy="1.57 0 0" />
+
+<xacro:wheel_link prefix="back_right" r="0.1" l="0.025" m="0.25" o_xyz="0 0.05 0" o_rpy="1.57 0 0" />
+
+<xacro:wheel_link prefix="back_left" r="0.1" l="0.025" m="0.25" o_xyz="0 -0.05 0" o_rpy="1.57 0 0" />
+
+
+<link name="center1_link">
+  <visual>
+    <geometry>
+      <cylinder radius="0.08" length="0.2" />
+    </geometry>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </visual>
+  <inertial>
+    <mass value="0.25" />
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <inertia ixx="0.00166" ixy="0" ixz="0" iyy="0.00166" iyz="0" izz="0.0008" />
+  </inertial>
+  
+</link>
+
+<link name="center2_link">
+  <visual>
+    <geometry>
+      <cylinder radius="0.05" length="0.2" />
+    </geometry>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </visual>
+  <inertial>
+    <mass value="0.25" />
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <inertia ixx="0.00135" ixy="0" ixz="0" iyy="0.00135" iyz="0" izz="0.00031" />
+  </inertial>
+</link>
+
+<link name="center3_link">
+  <visual>
+    <geometry>
+      <cylinder radius="0.03" length="0.2" />
+    </geometry>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </visual>
+  <inertial>
+    <mass value="0.25" />
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <inertia ixx="0.00114" ixy="0" ixz="0" iyy="0.00114" iyz="0" izz="0.00011" />
+  </inertial>
+</link>
+<xacro:body_link prefix="body" l="0.6" w="0.4" h="0.4" m="1" o_xyz="0 0 0" o_rpy="0 0 0" />
+
+<xacro:body_link prefix="camera" l="0.04" w="0.04" h="0.04" m="0.1" o_xyz="0 0 0" o_rpy="0 0 0" />
+
+
+<joint name="base_front_right_wheel_joint" type="continuous">
+
+<parent link="body_link" />
+
+<child link="front_right_link" />
+
+<origin xyz="0.25 0.2 -0.2" rpy="0 0 0"/>
+
+<axis xyz ="0 1 0"/>
+
+</joint>
+
+
+<joint name="base_front_left_wheel_joint" type="continuous">
+
+<parent link="body_link" />
+
+<child link="front_left_link" />
+
+<origin xyz="0.25 -0.2 -0.2" rpy="0 0 0"/>
+
+<axis xyz ="0 1 0"/>
+
+</joint>
+
+
+<joint name="base_back_right_wheel_joint" type="continuous">
+
+<parent link="body_link" />
+
+<child link="back_right_link" />
+
+<origin xyz="-0.25 0.2 -0.2" rpy="0 0 0"/>
+
+<axis xyz ="0 1 0"/>
+
+</joint>
+
+
+<joint name="base_back_left_wheel_joint" type="continuous">
+
+<parent link="body_link" />
+
+<child link="back_left_link" />
+
+<origin xyz="-0.25 -0.2 -0.2" rpy="0 0 0"/>
+
+<axis xyz ="0 1 0"/>
+
+</joint>
+
+
+<joint name="base_telescopic1_camera_joint" type="prismatic">
+
+<parent link="body_link" />
+
+<child link="center1_link" />
+
+<origin xyz="0 0 0.1" rpy="0 0 0"/>
+
+<axis xyz ="0 0 1"/>
+
+<limit lower="-0.2" upper="0.2" effort="100.0" velocity="0.5"/>
+
+</joint>
+
+
+<joint name="base_telescopic2_camera_joint" type="prismatic">
+
+<parent link="center1_link" />
+
+<child link="center2_link" />
+
+<origin xyz="0 0 0" rpy="0 0 0"/>
+
+<axis xyz ="0 0 1"/>
+
+<limit lower="-0.2" upper="0.2" effort="100.0" velocity="0.5"/>
+
+</joint>
+
+
+<joint name="base_telescopic3_camera_joint" type="prismatic">
+
+<parent link="center2_link" />
+
+<child link="center3_link" />
+
+<origin xyz="0 0 0" rpy="0 0 0"/>
+
+<axis xyz ="0 0 1"/>
+
+<limit lower="-0.2" upper="0.2" effort="100.0" velocity="0.5"/>
+
+</joint>
+
+
+<joint name="camera_mount_joint" type="fixed">
+
+<parent link="center3_link" />
+
+<child link="camera_link" />
+
+<origin xyz="0 0 0.102" rpy="0 0 0"/>
+
+<axis xyz ="0 1 0"/>
+
+</joint>
+
+
+<joint name="base_joint" type="fixed">
+
+<parent link="base_link" />
+
+<child link="body_link" />
+
+<origin xyz="0 0 0.3" rpy="0 0 0"/>
+
+
+</joint>
+
+
+
+<gazebo reference="camera_link">
+
+<sensor name="rover_camera" type="camera">
+
+<update_rate>30.0</update_rate>
+
+<always_on>true</always_on>
+
+<visualize>true</visualize>
+
+<camera>
+
+<horizontal_fov>1.0</horizontal_fov>
+
+<image>
+
+<width>320</width>
+
+<height>240</height>
+
+<format>R8G8B8</format>
+
+</image>
+
+<clip>
+
+<near>0.01</near>
+
+<far>5.0</far>
+
+</clip>
+
+</camera>
+
+<pose>0 0 0 0 0 0</pose>
+
+
+</sensor>
+
+
+
+
+</gazebo>
+
+
+
+
+<gazebo>
+
+<plugin
+
+filename="gz-sim-mecanum-drive-system"
+
+name="gz::sim::systems::MecanumDrive">
+
+<front_left_joint>base_front_left_wheel_joint</front_left_joint>
+
+<front_right_joint>base_front_right_wheel_joint</front_right_joint>
+
+<back_left_joint>base_back_left_wheel_joint</back_left_joint>
+
+<back_right_joint>base_back_right_wheel_joint</back_right_joint>
+
+</plugin>
+
+</gazebo>
+
+
+<gazebo reference="front_right_link">
+
+<mu1>1.0</mu1>
+
+<mu2>1.0</mu2>
+
+<fdir1>-1 1 0</fdir1> </gazebo>
+
+
+<gazebo reference="front_left_link">
+
+<mu1>1.0</mu1>
+
+<mu2>1.0</mu2>
+
+<fdir1>1 1 0</fdir1> </gazebo>
+
+
+<gazebo reference="back_right_link">
+
+<mu1>1.0</mu1>
+
+<mu2>1.0</mu2>
+
+<fdir1>-1 -1 0</fdir1> </gazebo>
+
+
+<gazebo reference="back_left_link">
+
+<mu1>1.0</mu1>
+
+<mu2>1.0</mu2>
+
+<fdir1>1 -1 0</fdir1> </gazebo>
+
+
+<ros2_control name="TelescopicSystem" type="system">
+  <hardware>
+    <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+  </hardware>
+
+  <joint name="base_telescopic1_camera_joint">
+    <command_interface name="position"/>
+    <state_interface name="position"/>
+    <state_interface name="velocity"/>
+  </joint>
+
+  <joint name="base_telescopic2_camera_joint">
+    <command_interface name="position"/>
+    <state_interface name="position"/>
+    <state_interface name="velocity"/>
+  </joint>
+
+  <joint name="base_telescopic3_camera_joint">
+    <command_interface name="position"/>
+    <state_interface name="position"/>
+    <state_interface name="velocity"/>
+  </joint>
+</ros2_control>
+
+<gazebo>
+  <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+    <parameters>$(find my_robot_bringup)/config/warehouse_controlleer.yaml</parameters>
+    
+    <controller_manager>
+      <ros__parameters>
+        <joint_group_position_controller>
+          <gains>
+            <base_telescopic1_camera_joint>
+              <p>2000.0</p>
+              <i>0.1</i>
+              <d>20.0</d>
+            </base_telescopic1_camera_joint>
+            <base_telescopic2_camera_joint>
+              <p>2000.0</p>
+              <i>0.1</i>
+              <d>20.0</d>
+            </base_telescopic2_camera_joint>
+            <base_telescopic3_camera_joint>
+              <p>2000.0</p>
+              <i>0.1</i>
+              <d>20.0</d>
+            </base_telescopic3_camera_joint>
+          </gains>
+        </joint_group_position_controller>
+      </ros__parameters>
+    </controller_manager>
+
+  </plugin>
+</gazebo>
+</robot>
+
+ 
