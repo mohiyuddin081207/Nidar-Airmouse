@@ -26,7 +26,6 @@ lookahead_distance = 0.15
 speed = 0.15
 inflation_radius = 0.45     # kept at 0.45: with 1 m corridors a wider band puts the whole corridor at cost >= 69 (3x path cost, 65% speed)
 INFLATION_DECAY = 5.0       # same value as before, just moved out of inflate_costmap_gradient()
-OCC_THRESH = 65             # NEW: occupancy value counted as a wall (old code also counted value 1 as a wall)
 target_error = 0.25
 robot_radius = 0.38# keep robot_r as the lethal radius and think about how to make it precise at turns as diagonal hitting possible  idea can change the radius dynamically but risky.
 previous_target=None
@@ -42,7 +41,6 @@ PP_K_L = 1.0                       # lookahead grows by this much per m/s of spe
 PP_ROT_ON = math.radians(45)       # spin in place only above this heading error
 PP_ROT_OFF = math.radians(25)      # ...and drive again below this (hysteresis)
 PP_W_ROT = 0.4                    # max in-place spin rate (rad/s)
-PP_K_END = 1.0                     # slow-down near the goal (1/s)
 PP_WINDOW_M = 1.5                  # nearest-point search looks this far ahead only
 
 _pp = {"key": None, "pts": None, "s": None, "rot": False, "v": 0.0, "t": None}
@@ -467,7 +465,7 @@ def pure_pursuit(current_x, current_y, current_heading, path, index,
     # ---- 5. curvature steering + speed profile
     kappa = 2.0 * math.sin(alpha) / Ld
     v = v_max * min(1.0, max(0.25, 1.0 - abs(alpha) / PP_ROT_ON))        # slower when misaligned
-    v = min(v, max(PP_V_MIN, PP_K_END * (dist_end - goal_tol)))          # slower near the end
+    v = min(v, max(PP_V_MIN, 1.0* (dist_end - goal_tol)))          # slower near the end
     if costmap is not None:                                              # slower in high-cost cells
         r = int(np.clip((current_y - oy) / res, 0, costmap.shape[0] - 1))
         c = int(np.clip((current_x - ox) / res, 0, costmap.shape[1] - 1))
@@ -542,7 +540,7 @@ def inflate_costmap_gradient(grid, resolution):
     """
     costmap = np.copy(grid)
 
-    obstacles = grid >= OCC_THRESH          # CHANGED (was: (grid >= 100) | (grid == 1))
+    obstacles = grid >= 100         # CHANGED (was: (grid >= 100) | (grid == 1))
 
     if not np.any(obstacles):
         return costmap
@@ -566,7 +564,7 @@ def inflate_costmap_gradient(grid, resolution):
 
 def clearance_map(grid, resolution):
     """NEW: distance (m) from every cell to the nearest real wall (no inflation)."""
-    obstacles = grid >= OCC_THRESH
+    obstacles = grid >= 100
     if not np.any(obstacles):
         return np.full(grid.shape, np.inf)
     return distance_transform_edt(~obstacles) * resolution
