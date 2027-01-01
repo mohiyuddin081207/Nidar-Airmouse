@@ -1,0 +1,26 @@
+- ros_topic_name: "/scan"
+  gz_topic_name: "/lidar"
+  ros_type_name: "sensor_msgs/msg/LaserScan"
+  gz_type_name: "gz.msgs.LaserScan"
+  direction: GZ_TO_ROS
+
+# Gazebo's perfect position, only for checking drift. Do not feed it to any node
+- ros_topic_name: "/truth"
+  gz_topic_name: "/model/iris_with_lidar/odometry"
+  ros_type_name: "nav_msgs/msg/Odometry"
+  gz_type_name: "gz.msgs.Odometry"
+  direction: GZ_TO_ROS
+
+# Drone TF from Gazebo (odom -> base_link). Used only with: ardu_odom.py -p gz_tf:=true
+
+# Gazebo time, for nodes started with -p use_sim_time:=true (not MAVROS)
+- ros_topic_name: "/clock"
+  gz_topic_name: "/clock"
+  ros_type_name: "rosgraph_msgs/msg/Clock"
+  gz_type_name: "gz.msgs.Clock"
+  direction: GZ_TO_ROS
+
+# Left out on purpose:
+#   /odom and /tf : ardu_odom.py publishes these
+#   /scan/points  : nothing uses it (gz topic /lidar/points), it only adds load
+#   camera topics : this drone has no camera

@@ -31,13 +31,8 @@ class CmdVelToPX4(Node):
         self.ready_pub = self.create_publisher(Bool, '/drone_ready', 10)
 
         self.create_subscription(Twist, '/cmd_vel', self.cmd_callback, 10)
-        # topic names differ between PX4 versions, so listen to the usual ones
-        for suffix in ('', '_v1'):
-            self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position' + suffix,
-                                     self.pos_callback, qos)
-        for suffix in ('', '_v1', '_v2', '_v3', '_v4'):
-            self.create_subscription(VehicleStatus, '/fmu/out/vehicle_status' + suffix,
-                                     self.status_callback, qos)
+        self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', self.pos_callback, qos)
+        self.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', self.status_callback, qos)
 
         self.pos = None
         self.status = None
@@ -49,7 +44,7 @@ class CmdVelToPX4(Node):
         self.last_request = 0.0
         self.tries = 0
         self.home = None          # (x, y, z, heading)
-        self.create_timer(0.05, self.loop)
+        self.create_timer(0.05, self.loop)   # 20 Hz
 
     def now(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -77,7 +72,7 @@ class CmdVelToPX4(Node):
         self.ready_pub.publish(ready)
 
         if self.state == 'ABORTED':
-            return                      # publish nothing; restart the node to fly again
+            return
         if self.pos is None or self.status is None:
             self.get_logger().warn('Waiting for position and status...', throttle_duration_sec=2.0)
             return
@@ -91,11 +86,11 @@ class CmdVelToPX4(Node):
             self.home = (p.x, p.y, p.z, p.heading)
             self.set_state('STREAM')
 
-        self.publish_mode()
         x0, y0, z0, yaw0 = self.home
         z_target = z0 - ALTITUDE        # NED: up is negative
 
         if self.state in ('STREAM', 'ARMING'):
+            self.publish_mode(use_position=True, use_velocity=False)
             self.publish_setpoint([x0, y0, z_target], [NAN] * 3, yaw0, NAN)
             if self.state == 'STREAM':
                 if now - self.t_state > 2.0:
@@ -119,12 +114,14 @@ class CmdVelToPX4(Node):
             return
 
         if self.state == 'CLIMB':
+            self.publish_mode(use_position=True, use_velocity=False)
             self.publish_setpoint([x0, y0, z_target], [NAN] * 3, yaw0, NAN)
             if abs(self.pos.z - z_target) < 0.2:
                 self.set_state('FLY')
             return
 
-        # FLY
+        # FLY: pure velocity control (position = [NAN, NAN, NAN])
+        self.publish_mode(use_position=False, use_velocity=True)
         fresh = now - self.cmd_time < CMD_TIMEOUT and now - self.pos_time < 0.5
         fwd = clamp(self.cmd.linear.x, MAX_V) if fresh else 0.0
         right = -clamp(self.cmd.linear.y, MAX_V) if fresh else 0.0
@@ -132,11 +129,17 @@ class CmdVelToPX4(Node):
         yaw = self.pos.heading
         vn = fwd * math.cos(yaw) - right * math.sin(yaw)
         ve = fwd * math.sin(yaw) + right * math.cos(yaw)
-        self.publish_setpoint([NAN, NAN, z_target], [vn, ve, NAN], NAN, turn)
+        # simple P-controller on altitude to produce vz (NED: negative is up)
+        vz = clamp(1.0 * (z_target - self.pos.z), 0.5)
+        self.publish_setpoint([NAN, NAN, NAN], [vn, ve, vz], NAN, turn)
 
-    def publish_mode(self):
+    def publish_mode(self, use_position=True, use_velocity=False):
         msg = OffboardControlMode()
-        msg.position, msg.velocity = True, True
+        msg.position = use_position
+        msg.velocity = use_velocity
+        msg.acceleration = False
+        msg.attitude = False
+        msg.body_rate = False
         msg.timestamp = self.stamp()
         self.offboard_pub.publish(msg)
 

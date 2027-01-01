@@ -28,6 +28,9 @@ setup(
             'control=drone_control.control:main',
             'control1=drone_control.control1:main',
             'control_original=drone_control.control_original:main',
+            'px4_control=drone_control.px4_setpoints:main',
+            'ardu_odom=drone_control.ardu_odom:main',
+            'ardu_control=drone_control.ardupiolet_setpoints:main',
         ],
     },
 )

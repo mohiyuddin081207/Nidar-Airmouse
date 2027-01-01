@@ -1,10 +1,12 @@
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from std_srvs.srv import Trigger
 from geometry_msgs.msg import Twist, PoseStamped
-from sensor_msgs.msg import LaserScan
 from drone_interfaces.msg import MissionComplete
-import heapq, math, threading, time
+from tf2_ros import Buffer, TransformListener, TransformException
+from sensor_msgs.msg import LaserScan, BatteryState
+import  math, threading, time
 from enum import Enum, auto
 import numpy as np
 import scipy.interpolate as si
@@ -22,43 +24,57 @@ class RobotState(Enum):
     CUSTOM_TASK =auto()  # 6 .any custom task
 
 
-lookahead_distance = 0.15
+lookahead_distance = 0.20
 speed = 0.15
-inflation_radius = 0.45     # kept at 0.45: with 1 m corridors a wider band puts the whole corridor at cost >= 69 (3x path cost, 65% speed)
+inflation_radius = 0.46     # kept at 0.45: with 1 m corridors a wider band puts the whole corridor at cost >= 69 (3x path cost, 65% speed)
 INFLATION_DECAY = 5.0       # same value as before, just moved out of inflate_costmap_gradient()
-OCC_THRESH = 65             # NEW: occupancy value counted as a wall (old code also counted value 1 as a wall)
-target_error = 0.25
-robot_radius = 0.38# keep robot_r as the lethal radius and think about how to make it precise at turns as diagonal hitting possible  idea can change the radius dynamically but risky.
+target_error = 0.28
+robot_radius = 0.40# keep robot_r as the lethal radius and think about how to make it precise at turns as diagonal hitting possible  idea can change the radius dynamically but risky.
 previous_target=None
 pathGlobal = 0
 step_friction=3.0
-corridr_frontier_dist = 4
+ 
+
+
+# ---------------- mission time & battery safety ----------------
+MISSION_TIME_LIMIT = 18.0 * 60.0   # 1800 s (30 minutes total)
+RETURN_TIME_SAFETY = 1.5         # safety multiplier on estimated return time
+MIN_RETURN_SPEED = 0.06          # m/s floor (worst-case return speed)
+TIME_CHECK_PERIOD = 2.0          # s between checks
+
+BATTERY_TOPIC = '/battery_state' # change to match your drone's topic
+MIN_START_BATTERY = 0.25         # 25% minimum to start exploration (0.0–1.0 scale)
+RETURN_BATTERY_PCT = 0.20        # 20% hard reserve: trigger RETURNING_HOME immediately
+BATTERY_SAFETY_MARGIN = 0.05     # extra 5% buffer
+BATTERY_BURN_PER_M = 0.008       # ~0.8% battery per meter (adjust from real flight logs)
+BATTERY_CHECK_PERIOD = 1.0       # s between checks
+
+
+
+
 
 
 PP_V_MIN = 0.06                    # slowest forward speed while driving (m/s)
-PP_W_MAX = 1.0                     # max turn rate (rad/s)
+PP_W_MAX = 0.8                     # max turn rate (rad/s)
 PP_A_MAX = 0.4                     # max speed-up (m/s^2); braking is not limited
 PP_K_L = 1.0                       # lookahead grows by this much per m/s of speed
 PP_ROT_ON = math.radians(45)       # spin in place only above this heading error
 PP_ROT_OFF = math.radians(25)      # ...and drive again below this (hysteresis)
 PP_W_ROT = 0.4                    # max in-place spin rate (rad/s)
-PP_K_END = 1.0                     # slow-down near the goal (1/s)
 PP_WINDOW_M = 1.5                  # nearest-point search looks this far ahead only
 
 _pp = {"key": None, "pts": None, "s": None, "rot": False, "v": 0.0, "t": None}
 
 
 # ---------------- tuning ----------------
-USE_DIJKSTRA_ABOVE = 0      # more groups than this -> one Dijkstra, otherwise A* per candidate
+    
 FGROUPS_MAX = None          # None = keep all groups (needed for Dijkstra to matter); 5 = old behaviour
 MIN_GROUP_CELLS = 4         # same as your old  len(g[1]) > 8
-H_WEIGHT = 1.3              # A* heuristic weight (1.0 = exact; 1.3 is faster, same paths in tests)
-MAX_CANDIDATES = 3          # A* branch: stop after this many paths found
-MAX_ATTEMPTS = 6            # A* branch: never more than this many A* calls
-LOCAL_RADIUS_M = 3.0        # frontiers within this path cost compete first ("local first")
+MIN_GROUP_CELLS_SMALL=1
+LOCAL_RADIUS_M = 1.5        # frontiers within this path cost compete first ("local first")
 GAIN_RADIUS_M = 0.8         # unknown density is measured around the target
 SIZE_CAP = 40
-D0 = 1.0                    # metres, keeps tiny distances from dominating
+D0 = 0.6                    # metres, keeps tiny distances from dominating
 W_TURN = 0.5                # 0 = ignore heading
 W_CONT = 0.5                # bonus for targets near the previous one
 D_CONT = 2.0
@@ -71,44 +87,49 @@ REPEAT_RADIUS_M = 0.30
 PRINT_SELECTION = True      # one debug line per decision
 
 # ---------------- recovery (NEW; replaces localControl) ----------------
-TRIG_R = 0.28               # laser: obstacle closer than this in front -> RECOVERY. Set to real half-width + 5-8 cm
-TRIG_ARC = math.radians(60) # "in front" = +/- this angle
-RELEASE_R = 0.36            # laser phase ends when the nearest obstacle (any direction) is at least this far
-HARD_RADIUS = 0.22          # real half-width + margin: the only inflation used while escaping
+
+ENTRY_DIST = 1.0      # m to drive straight from start into the arena
+ENTRY_TIMEOUT = 30.0  # s safety timeout
+
+
+
+
+
+
+TRIG_R = 0.32               # laser: obstacle closer than this in front -> RECOVERY. Set to real half-width + 5-8 cm
+TRIG_ARC = math.radians(120) # "in front" = +/- this angle
+RELEASE_R = 0.4            # laser phase ends when the nearest obstacle (any direction) is at least this far
+HARD_RADIUS = 0.32          # real half-width + margin: the only inflation used while escaping
 ESCAPE_CLEAR = robot_radius + 0.05   # map phase ends when map clearance at the robot is at least this
 ESCAPE_MARGIN = 0.08        # escape goal is this much deeper into clear space, so the robot really crosses the line
 REC_V = 0.06                # recovery speeds
-REC_W = 0.5
+REC_W = 0.3
 REC_TIMEOUT = 8.0           # s; give up, blacklist the target, re-plan
 MAX_REC_PER_TARGET = 2      # recoveries for the same target before it is blacklisted
 MAX_NO_PATH = 3             # consecutive "frontiers exist but no path" before going home
 STUCK_TIME = 4.0            # s without STUCK_DIST progress while commanding forward -> RECOVERY
 STUCK_DIST = 0.05
 PATH_CHECK_PERIOD = 1.0     # s; re-check the path ahead against the newest map
-PATH_CHECK_AHEAD_M = 1.5
+PATH_CHECK_AHEAD_M = 2.0
 BLACKLIST_RADIUS_M = 0.5
 BLACKLIST_TTL = 60.0        # s; blacklisted targets become available again after this
 HOME_NEAR_M = 1.0           # if the start pose is inside inflation, stop at the nearest safe cell within this
-
-# ---------------- room detection + room task (NEW) ----------------
-# ROOM_HALF = 1.0             # expected distance from the room centre to each of the 3 walls (2 x 2 m room)
-# ROOM_TOL = 0.25             # accepted error on that distance
-# ROOM_SIDE_OFFSETS = (-0.8, -0.4, 0.0, 0.4, 0.8)   # parallel rays per closed side: the wall must be seen along its length
-# ROOM_MIN_HITS = 4           # rays (of the 5) that must hit the wall for a side to count as closed
-# ROOM_END_CHECK = 0.4        # side walls must stop at the opening: no side wall this far past it (rejects dead-end corridors)
-# ROOM_OPEN_MIN = 1.4         # open side: no wall closer than this along the centre ray
-# ROOM_OPEN_KNOWN = 1.0       # ...and at least this much of it already mapped as free
-# ROOM_SEARCH_R = 3.0         # look for room centres within this distance of the robot
-# ROOM_ANGLE_STEP = math.pi / 2   # orientations tried; use math.radians(15) if rooms are not aligned with the map axes
-# ROOM_CHECK_PERIOD = 1.0     # s; how often the check runs (EXPLORING / TRACKING only)
-# ROOM_SPIN_W = 0.5           # rad/s for the 360 deg turn
-# ROOM_VISITED_R = 1.0        # a room centre within this of a finished/abandoned room is ignored
-# ROOM_MAX_ATTEMPTS = 2       # tries per room (a recovery on the way counts as a failed try)
-
+ 
 _SQRT2 = 1.41421356
 _NEIGHBORS = [(0, 1, 1.0), (0, -1, 1.0), (1, 0, 1.0), (-1, 0, 1.0),
               (1, 1, _SQRT2), (1, -1, _SQRT2), (-1, 1, _SQRT2), (-1, -1, _SQRT2)]
 _chosen_targets = []        # [(x, y, count)]  memory used by MAX_REPEAT_TARGETS
+
+last_field = None
+
+
+
+
+def path_len(pts):
+    return sum(math.hypot(a[0]-b[0],a[1]-b[1])  for a,b in  zip(pts,pts[1:]))
+
+
+
 
 
 
@@ -138,67 +159,9 @@ class TargetBlacklist:
         self.items = [it for it in self.items if it[2] > now]
         return any(math.hypot(x - bx, y - by) < self.radius for bx, by, _ in self.items)
 
+ 
 
-def heuristic(a, b):
-    dx = abs(a[0] - b[0])
-    dy = abs(a[1] - b[1])
-    return (dx + dy) + (_SQRT2 - 2.0) * min(dx, dy)          # octile distance
-
-
-def astar(array, start, goal, max_nodes=None, h_weight=H_WEIGHT, allow_partial=False):
-    """array: 100 = lethal, 0..99 = traversable (gradient cost). Returns [(row, col), ...] or None."""
-    rows, cols = array.shape
-    start, goal = (int(start[0]), int(start[1])), (int(goal[0]), int(goal[1]))
-    if max_nodes is None:
-        max_nodes = int(rows * cols * 0.5)
-    if not (0 <= goal[0] < rows and 0 <= goal[1] < cols) or array[goal] >= 100:
-        return None
-
-    g_score, came_from, closed = {start: 0.0}, {}, set()
-    heap = [(h_weight * heuristic(start, goal), start)]
-    expanded = 0
-    best_node, best_h = start, heuristic(start, goal)
-
-    while heap:
-        _, cur = heapq.heappop(heap)
-        if cur in closed:
-            continue
-        if cur == goal:
-            return _reconstruct(came_from, cur)
-        closed.add(cur)
-        expanded += 1
-        if expanded > max_nodes:
-            break
-        h_cur = heuristic(cur, goal)
-        if h_cur < best_h:
-            best_node, best_h = cur, h_cur
-        g_cur = g_score[cur]
-        for di, dj, step in _NEIGHBORS:
-            nb = (cur[0] + di, cur[1] + dj)
-            if not (0 <= nb[0] < rows and 0 <= nb[1] < cols):
-                continue
-            cell = array[nb[0], nb[1]]
-            if cell >= 100 or nb in closed:
-                continue
-            g = g_cur + step * (1.0 + (float(cell) / 99.0) * step_friction)
-            if g < g_score.get(nb, float("inf")):
-                g_score[nb] = g
-                came_from[nb] = cur
-                heapq.heappush(heap, (g + h_weight * heuristic(nb, goal), nb))
-
-    if allow_partial and best_node != start:
-        return _reconstruct(came_from, best_node)
-    return None
-
-
-def _reconstruct(came_from, node):
-    path = [node]
-    while node in came_from:
-        node = came_from[node]
-        path.append(node)
-    path.reverse()
-    return path
-
+ 
 
 class _CostField:
     def __init__(self, matrix, source_rc, friction):
@@ -246,32 +209,21 @@ class _CostField:
         return [(int(self.coords[k][0]), int(self.coords[k][1])) for k in nodes]
 
 
-def dijkstra(array, start, goal):
-    """Drop-in alternative to astar(): same arguments, same return ([(row, col), ...] or None)."""
-    field = _CostField(array, start, step_friction)
-    if not field.valid:
-        return None
-    return field.path_to((int(goal[0]), int(goal[1])))
-
+ 
 
 # ======================================================================
 #  Groups
 # ======================================================================
-def fGroups(groups):
+def fGroups(groups, min_cells=MIN_GROUP_CELLS_SMALL):
     sorted_groups = sorted(groups.items(), key=lambda x: len(x[1]), reverse=True)
-    kept = [g for g in sorted_groups if len(g[1]) >= MIN_GROUP_CELLS]
+    kept = [g for g in sorted_groups if len(g[1]) >= min_cells]
     if FGROUPS_MAX is not None:
         kept = kept[:FGROUPS_MAX]
     print(f"length of groups{len(sorted_groups)} kept{len(kept)}")
     return kept
 
 
-def _path_cost_m(cell_path, matrix, resolution):
-    total = 0.0
-    for a, b in zip(cell_path, cell_path[1:]):
-        step = _SQRT2 if (a[0] != b[0] and a[1] != b[1]) else 1.0
-        total += step * (1.0 + float(matrix[b]) / 99.0 * step_friction)
-    return total * resolution
+ 
 
 
 def _repeat_count(x, y):
@@ -294,6 +246,7 @@ def _remember(x, y):
 # ======================================================================
 def findClosestGroup(matrix, groups, current, resolution, originX, originY,
                      heading=None, unknown=None, prev_target=None, blacklist=None, now=None):
+    global last_field
     """Returns a world-coordinate path [(x, y), ...] or None (nothing reachable / nothing worth going to)."""
     t_start = time.perf_counter()
     rows, cols = matrix.shape
@@ -307,7 +260,7 @@ def findClosestGroup(matrix, groups, current, resolution, originX, originY,
     prev = prev_target if prev_target is not None else previous_target
 
     min_cells = MIN_GOAL_DIST_M / resolution
-    use_dijkstra = len(groups) > USE_DIJKSTRA_ABOVE
+    
 
     def goal_ok(gx, gy):
         if blacklist is not None and blacklist.contains(gx, gy, now):
@@ -317,12 +270,13 @@ def findClosestGroup(matrix, groups, current, resolution, originX, originY,
     cands = []
 
     # ---------------- candidate generation ----------------
-    if use_dijkstra:
-        field = _CostField(matrix, cur, step_friction)
-        if not field.valid:
+     
+    field = _CostField(matrix, cur, step_friction)
+    if not field.valid:
             print(f"[SELECT] NONE: robot cell {cur} is lethal/unknown, value={matrix[cur]}")
             return None
-        for gid, cells in groups:
+    last_field=field
+    for gid, cells in groups:
             arr = np.asarray(cells)
             far = np.hypot(arr[:, 0] - cur[0], arr[:, 1] - cur[1]) >= min_cells    # not under the robot
             if not np.any(far):
@@ -338,48 +292,27 @@ def findClosestGroup(matrix, groups, current, resolution, originX, originY,
             if goal_ok(gx, gy):
                 cands.append({"goal": goal, "xy": (gx, gy), "size": len(cells),
                               "cost_m": float(d[k]) * resolution, "path": field.path_to(goal)})
-    else:
-        lab, _ = label(matrix < 100, structure=np.ones((3, 3)))                    # skips sealed pockets
-        robot_lab = lab[cur[0], cur[1]]
-        if robot_lab == 0:
-            print(f"[SELECT] NONE: robot cell {cur} is lethal, value={matrix[cur]}")
-            return None
-        ranked = []
-        for gid, cells in groups:
-            arr = np.asarray(cells)
-            eu = np.hypot(arr[:, 0] - cur[0], arr[:, 1] - cur[1])
-            far = eu >= min_cells
-            if not np.any(far):
-                continue
-            arr, eu = arr[far], eu[far]
-            k = int(np.argmin(eu))                                                 # nearest real frontier cell
-            goal = (int(arr[k][0]), int(arr[k][1]))
-            if lab[goal[0], goal[1]] != robot_lab:
-                continue
-            gx, gy = goal[1] * resolution + originX, goal[0] * resolution + originY
-            if goal_ok(gx, gy):
-                ranked.append((len(cells) / (eu[k] * resolution), len(cells), goal, (gx, gy)))
-        ranked.sort(key=lambda r: r[0], reverse=True)
-        found = attempts = 0
-        for _, size, goal, xy in ranked:
-            if found >= MAX_CANDIDATES or attempts >= MAX_ATTEMPTS:
-                break
-            attempts += 1
-            cp = astar(matrix, cur, goal)
-            if cp and len(cp) > 1:
-                found += 1
-                cands.append({"goal": goal, "xy": xy, "size": size,
-                              "cost_m": _path_cost_m(cp, matrix, resolution), "path": cp})
-
+    # else: 
+    #     # can add a new library for astar
     if not cands:
-        findClosestGroup.last = {"branch": "dijkstra" if use_dijkstra else "astar",
+        findClosestGroup.last = {"branch": "dijkstra"  ,
                                  "groups": len(groups), "candidates": 0}
         print(f"[SELECT] NONE: {len(groups)} groups, all rejected")
         return None
 
     # ---------------- scoring (identical for both branches) ----------------
-    local = [c for c in cands if c["cost_m"] <= LOCAL_RADIUS_M]
-    pool = local if local else cands
+    normal_local = [c for c in cands if c["cost_m"] <= LOCAL_RADIUS_M and c["size"] >= MIN_GROUP_CELLS]
+    small_local  = [c for c in cands if c["cost_m"] <= LOCAL_RADIUS_M]
+    normal_far   = [c for c in cands if c["size"] >= MIN_GROUP_CELLS]
+
+    if normal_local:
+        pool, tier = normal_local, "local-normal"
+    elif small_local:
+        pool, tier = small_local, "local-small"
+    elif normal_far:
+        pool, tier = normal_far, "far-normal"
+    else:
+        pool, tier = cands, "far-small"
 
     gain_map = None
     if unknown is not None:
@@ -404,8 +337,8 @@ def findClosestGroup(matrix, groups, current, resolution, originX, originY,
             cont = W_CONT * math.exp(-dp / D_CONT)
             if dp < HYST_RADIUS_M:
                 hyst = HYST_BONUS
-
-        c["score"] = info / (c["cost_m"] + D0) * turn_f * (1.0 + cont) * hyst
+         
+        c["score"] = info / ((c["cost_m"] + D0)**2.0) * turn_f * (1.0 + cont) * hyst
         if c["score"] > best_score:
             best, best_score = c, c["score"]
 
@@ -413,13 +346,13 @@ def findClosestGroup(matrix, groups, current, resolution, originX, originY,
     # CHANGED: cell centres (+0.5) instead of cell corners, so world -> cell -> world round-trips exactly
     world = [((p[1] + 0.5) * resolution + originX, (p[0] + 0.5) * resolution + originY) for p in best["path"]]
 
-    findClosestGroup.last = {"branch": "dijkstra" if use_dijkstra else "astar", "groups": len(groups),
-                             "candidates": len(cands), "local": bool(local), "goal_xy": best["xy"],
+    findClosestGroup.last = {"branch": "dijkstra"  , "groups": len(groups),"local": tier.startswith("local"),
+                             "candidates": len(cands), "tier": tier, "goal_xy": best["xy"],
                              "cost_m": best["cost_m"], "score": best_score}
     if PRINT_SELECTION:
-        print(f"[SELECT] {findClosestGroup.last['branch']} groups={len(groups)} cand={len(cands)} "
-              f"local={bool(local)} goal=({best['xy'][0]:.2f},{best['xy'][1]:.2f}) "
-              f"cost={best['cost_m']:.1f}m score={best_score:.3f} "
+        print(f"[SELECT] dijkstra tier={tier} groups={len(groups)} cand={len(cands)} "
+              f"goal=({best['xy'][0]:.2f},{best['xy'][1]:.2f}) cost={best['cost_m']:.1f}m "
+              f"size={best['size']} score={best_score:.3f} "
               f"{(time.perf_counter() - t_start) * 1000:.0f}ms")
     return world
 
@@ -569,7 +502,7 @@ def pure_pursuit(current_x, current_y, current_heading, path, index,
     # ---- 5. curvature steering + speed profile
     kappa = 2.0 * math.sin(alpha) / Ld
     v = v_max * min(1.0, max(0.25, 1.0 - abs(alpha) / PP_ROT_ON))        # slower when misaligned
-    v = min(v, max(PP_V_MIN, PP_K_END * (dist_end - goal_tol)))          # slower near the end
+    v = min(v, max(PP_V_MIN, 1.0* (dist_end - goal_tol)))          # slower near the end
     if costmap is not None:                                              # slower in high-cost cells
         r = int(np.clip((current_y - oy) / res, 0, costmap.shape[0] - 1))
         c = int(np.clip((current_x - ox) / res, 0, costmap.shape[1] - 1))
@@ -628,14 +561,7 @@ def assign_groups(matrix):
     return matrix, groups
 
 
-def pathLength(path):
-    points = np.array([(p[0], p[1]) for p in path])
-    differences = np.diff(points, axis=0)
-    distances = np.hypot(differences[:,0], differences[:,1])
-    total_distance = np.sum(distances)
-
-    return total_distance
-
+ 
 
 def inflate_costmap_gradient(grid, resolution):
     """
@@ -644,7 +570,7 @@ def inflate_costmap_gradient(grid, resolution):
     """
     costmap = np.copy(grid)
 
-    obstacles = grid >= OCC_THRESH          # CHANGED (was: (grid >= 100) | (grid == 1))
+    obstacles = grid >= 100         # CHANGED (was: (grid >= 100) | (grid == 1))
 
     if not np.any(obstacles):
         return costmap
@@ -668,7 +594,7 @@ def inflate_costmap_gradient(grid, resolution):
 
 def clearance_map(grid, resolution):
     """NEW: distance (m) from every cell to the nearest real wall (no inflation)."""
-    obstacles = grid >= OCC_THRESH
+    obstacles = grid >= 100
     if not np.any(obstacles):
         return np.full(grid.shape, np.inf)
     return distance_transform_edt(~obstacles) * resolution
@@ -692,97 +618,8 @@ def plan_escape(grid, clear, row, col):
         return None
     return f.path_to((int(rr[k]), int(cc[k])))
 
-
-def _ray(grid, res, ox, oy, x, y, ang, max_d):
-    """Walk along a ray on the occupancy grid.
-    Returns (distance to the first wall cell or inf, distance to the first unknown cell or inf)."""
-    d = np.arange(0.0, max_d, res * 0.5)
-    cols = np.floor((x + d * math.cos(ang) - ox) / res).astype(int)
-    rows = np.floor((y + d * math.sin(ang) - oy) / res).astype(int)
-    inside = (rows >= 0) & (rows < grid.shape[0]) & (cols >= 0) & (cols < grid.shape[1])
-    vals = np.full(d.size, -1, dtype=np.int16)
-    vals[inside] = grid[rows[inside], cols[inside]]
-    wall = vals >= OCC_THRESH
-    unknown = vals < 0
-    wall_d = float(d[np.argmax(wall)]) if wall.any() else float("inf")
-    unknown_d = float(d[np.argmax(unknown)]) if unknown.any() else float("inf")
-    return wall_d, unknown_d
-
-
-# def _u_shape(grid, res, ox, oy, x, y, theta):
-#     """Is (x, y) the centre of a room that is closed on 3 sides and open towards angle theta?
-#     Checks: back + both side walls at ~ROOM_HALF along most of their length, the open side free,
-#     and the side walls ending at the opening.
-#     Returns (error, (cx, cy)) with a refined centre, or None."""
-#     dist = {}
-#     for name, a in (("back", theta + math.pi), ("left", theta + math.pi / 2), ("right", theta - math.pi / 2)):
-#         hits = []
-#         for off in ROOM_SIDE_OFFSETS:                       # parallel rays, shifted along the wall
-#             px = x + off * math.cos(a + math.pi / 2)
-#             py = y + off * math.sin(a + math.pi / 2)
-#             wd, ud = _ray(grid, res, ox, oy, px, py, a, ROOM_HALF + ROOM_TOL + 0.1)
-#             if abs(wd - ROOM_HALF) <= ROOM_TOL and ud > wd:  # wall at ~1 m, seen through mapped free space
-#                 hits.append(wd)
-#         if len(hits) < ROOM_MIN_HITS:
-#             return None
-#         dist[name] = float(np.median(hits))
-
-#     wd, ud = _ray(grid, res, ox, oy, x, y, theta, ROOM_OPEN_MIN)   # the open side
-#     if wd < ROOM_OPEN_MIN or ud < ROOM_OPEN_KNOWN:
-#         return None
-
-#     # a room's side walls end at the opening; a dead-end corridor's walls keep going
-#     ex = x + (ROOM_HALF + ROOM_END_CHECK) * math.cos(theta)
-#     ey = y + (ROOM_HALF + ROOM_END_CHECK) * math.sin(theta)
-#     for a in (theta + math.pi / 2, theta - math.pi / 2):
-#         wd, ud = _ray(grid, res, ox, oy, ex, ey, a, ROOM_HALF + ROOM_TOL)
-#         if wd < ROOM_HALF + ROOM_TOL or ud < ROOM_HALF + ROOM_TOL:   # wall continues, or not mapped yet
-#             return None
-
-#     shift_lr = (dist["left"] - dist["right"]) / 2.0        # move to the middle between the side walls
-#     shift_back = dist["back"] - ROOM_HALF                  # and ROOM_HALF from the back wall
-#     cx = x + shift_lr * math.cos(theta + math.pi / 2) + shift_back * math.cos(theta + math.pi)
-#     cy = y + shift_lr * math.sin(theta + math.pi / 2) + shift_back * math.sin(theta + math.pi)
-#     err = abs((dist["left"] + dist["right"]) / 2.0 - ROOM_HALF) + abs(shift_lr) + abs(shift_back)
-#     return err, (cx, cy)
-
-
-# def check_room(grid, res, ox, oy, rx, ry, skip=()):
-#     """Look for a ~2 x 2 m room closed on 3 sides near the robot (rx, ry).
-#     skip: [(x, y), ...] room centres already done or abandoned.
-#     Returns the room centre (x, y) in world coordinates, or None."""
-#     from scipy.ndimage import maximum_filter
-#     clear = clearance_map(grid, res)
-#     H, W = grid.shape
-#     rc = int(math.floor((ry - oy) / res)); cc = int(math.floor((rx - ox) / res))
-#     R = int(ROOM_SEARCH_R / res)
-#     r0, r1, c0, c1 = max(0, rc - R), min(H, rc + R + 1), max(0, cc - R), min(W, cc + R + 1)
-#     if r0 >= r1 or c0 >= c1:
-#         return None
-#     sub = clear[r0:r1, c0:c1]
-#     g = grid[r0:r1, c0:c1]
-#     # candidate centres: mapped free, about ROOM_HALF from the nearest wall, on the clearance ridge
-#     ridge = sub >= maximum_filter(sub, size=7) - 1e-6
-#     cand = (g >= 0) & (g < OCC_THRESH) & (np.abs(sub - ROOM_HALF) <= ROOM_TOL) & ridge
-#     rr, ccs = np.nonzero(cand)
-#     keep = (rr % 2 == 0) & (ccs % 2 == 0)                   # every 2nd cell is enough
-#     rr, ccs = rr[keep] + r0, ccs[keep] + c0
-
-#     best = None
-#     thetas = np.arange(0.0, 2 * math.pi - 1e-6, ROOM_ANGLE_STEP)
-#     for r, c in zip(rr, ccs):
-#         x, y = (c + 0.5) * res + ox, (r + 0.5) * res + oy
-#         for th in thetas:
-#             out = _u_shape(grid, res, ox, oy, x, y, float(th))
-#             if out is None:
-#                 continue
-#             err, (cx, cy) = out
-#             if any(math.hypot(cx - sx, cy - sy) < ROOM_VISITED_R for sx, sy in skip):
-#                 continue
-#             if best is None or err < best[0]:
-#                 best = (err, (cx, cy))
-#     return best[1] if best else None
-
+ 
+ 
 
 def scan_sector_min(msg, center, half_width):
     """NEW: smallest valid range in the sector [center - half_width, center + half_width] (robot frame, rad).
@@ -809,7 +646,7 @@ def closest_obstacle(msg):
     return float(r[k]), _pp_wrap(float(a[k]))
 
 
-def exploration(data,resolution,column,row,originX,originY,yaw=None, prev_target=None, blacklist=None):
+def exploration(data,resolution,column,row,originX,originY,yaw=None, prev_target=None, blacklist=None,gate=None):
     """CHANGED: returns (costmap, path, status) with status in "OK", "NO_FRONTIERS", "NO_PATH".
     Before, "frontiers exist but none reachable" also returned -1 and the robot went home."""
     global pathGlobal
@@ -818,16 +655,33 @@ def exploration(data,resolution,column,row,originX,originY,yaw=None, prev_target
     costmap[row][column] = 0 #makes robots position free
     unknown_mask = (grid == -1)
     frontier_grid = frontierB(np.copy(costmap))
+
+    gate_behind = None
+    if gate is not None:
+        gx, gy, th = gate
+        rows, cols = np.indices(frontier_grid.shape)
+        fx = (cols + 0.5) * resolution + originX - gx
+        fy = (rows + 0.5) * resolution + originY - gy
+        u = fx * math.cos(th) + fy * math.sin(th)
+        gate_behind = u < 0.0
+        frontier_grid[gate_behind & (frontier_grid == -2)] = 0
+
+
+
+
     frontier_grid, groups = assign_groups(frontier_grid)
     groups = fGroups(groups)
     if len(groups) == 0: #see if frontiers left to search in that groups
         path, status = -1, "NO_FRONTIERS"
     else:
-        astar_matrix = np.copy(costmap)
-        astar_matrix[astar_matrix < 0] = 100  # Treat unexplored areas as walls
+        dijkstra_matrix = np.copy(costmap)
+        dijkstra_matrix[dijkstra_matrix < 0] = 100  # Treat unexplored areas as walls
+        if gate_behind is not None:
+            dijkstra_matrix[gate_behind] = 100
+            dijkstra_matrix[row, column] = 0
 
         path = findClosestGroup(
-            matrix=astar_matrix,
+            matrix=dijkstra_matrix,
             groups=groups,
             current=(row, column),
             resolution=resolution,
@@ -840,7 +694,7 @@ def exploration(data,resolution,column,row,originX,originY,yaw=None, prev_target
         )
 
         if path is not None:
-            path = smooth_checked(path, astar_matrix, resolution, originX, originY, 5)
+            path = smooth_checked(path, dijkstra_matrix, resolution, originX, originY, 5)
             status = "OK"
         else:
             path, status = -1, "NO_PATH"
@@ -852,21 +706,30 @@ def exploration(data,resolution,column,row,originX,originY,yaw=None, prev_target
 class navigationControl(Node):
     def __init__(self):
         super().__init__('Exploration')
+
+        self.land_cli = self.create_client(Trigger, '/land')
+
+
+
         self.subscription = self.create_subscription(OccupancyGrid,'map',self.map_callback,10)
         self.subscription = self.create_subscription(Odometry,'odom',self.odom_callback,10)
         self.subscription = self.create_subscription(LaserScan,'scan',self.scan_callback,10)
         self.subscription =self.create_subscription(MissionComplete,'mission_complete',self.mission_complete_callback,10)
+        self.create_subscription(BatteryState, BATTERY_TOPIC, self.battery_callback, 10)
         self.publisher = self.create_publisher(Twist, '/cmd_vel', 10)
         # Publisher for the updated costmap gradient
         self.costmap_pub = self.create_publisher(OccupancyGrid, '/custom_costmap', 10)
 
         # Publisher for the active A* / BSpline path
         self.path_pub = self.create_publisher(Path, '/global_plan', 10)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.pose_ready = False
         self.costmap=None
         self.initial_pose=None
         self.returning_home=False
         self.Mission_complete=False
-        self.enter_room=False
+         
 
         # NEW
         self.map_data = None
@@ -888,43 +751,81 @@ class navigationControl(Node):
         self.rec_target = None
         self.stuck_anchor = None
         self.last_path_check = 0.0
-        self.last_room_check = 0.0
-        self.rooms_done = []          # [(x, y)] rooms visited (or given up on)
-        self.room_attempts = []       # [[x, y, n]]
-        self.room_centre = None
-        self.room_phase = None
-        self.spin_acc = 0.0
-        self.spin_last = 0.0
+         
+         
+     
+        
 
-        print("[INFO] EXPLORATION MODE ACTIVE2")
+
+        self.initial_yaw = None
+        self.entered = False
+        self.entry_gate = None    # (gx, gy, th) recorded after driving straight in
+        self.entry_t0 = None
+
+
+   
+
+        # Time cap
+        self.mission_t0 = None
+        self.time_return = False
+        self.last_time_check = 0.0
+
+        # Battery
+        self.battery_pct = None          # 0.0 to 1.0
+        self.battery_return = False
+        self.last_battery_check = 0.0
+        self.mission_started = False     # gates exploration start until battery check passes
+
+                 
+        self.home_start = 0.0     
+        self.cum = [0.0]
+
+        print("[INFO] EXPLORATION MODE ACTIVE0")
         threading.Thread(target=self.exp, daemon=True).start() #run a thread parallel to the topics data flow .
 
 
     def exp(self):
         global previous_target
-        rate = self.create_rate(10)
-
-        while rclpy.ok():
-            if self.map_data is None or self.odom_data is None or self.scan_data is None:
+        rate = self.create_rate(20)
+        try:
+          while rclpy.ok():
+            if self.map_data is None or self.scan_data is None:
                 rate.sleep()
+                print(f" mapdata :{bool(self.map_data)},scan {bool(self.scan_data)}")
                 continue
-            self._load_map()     # NEW: one consistent map snapshot per loop
+            if not self.update_pose_from_tf():
+                rate.sleep()
+                print(f" pose_update :{bool(self.update_pose_from_tf)}")
+                continue
 
-            # # NEW: room check, ~1 Hz, only while exploring
-            # if self.state in (RobotState.EXPLORING, RobotState.TRACKING) and \
-            #         time.time() - self.last_room_check > ROOM_CHECK_PERIOD:
-            #     self.last_room_check = time.time()
-            #     centre = check_room(self.grid, self.resolution, self.originX, self.originY,
-            #                         self.x, self.y, skip=self.rooms_done)
-            #     if centre is not None:
-            #         self.start_room_task(centre)
+            if not self.mission_started:
+                if not self.battery_ready_to_start():
+                    print(f" battery_health :{(self.mission_started)}")
+                    rate.sleep()
+                    continue
+                self.mission_started = True
+                self.mission_t0 = time.time()
+                print(f"[INFO] Battery OK ({self.battery_pct * 100:.1f}%). Starting mission clock.")
 
+            
+            self.time_check()
+            self.battery_check()
+            self._load_map()    
+
+ 
             if self.state == RobotState.EXPLORING:
+
+                if not self.entered and not self.Mission_complete:
+                    self.entry_step()
+                    rate.sleep()
+                    continue
+
+
                 row, column = self.world_to_cell(self.x, self.y)
                 self.costmap, path, status = exploration(
                     self.grid,self.resolution, column, row,
                     self.originX, self.originY, yaw=self.yaw, prev_target=previous_target,
-                    blacklist=self.blacklist)
+                    blacklist=self.blacklist,gate=self.entry_gate)
                 self.publish_costmap(self.costmap)
 
                 if self.Mission_complete or status == "NO_FRONTIERS":
@@ -985,7 +886,7 @@ class navigationControl(Node):
                     grid_data[curr_row][curr_col] = 0
                     grid_data[grid_data < 0] = 100
 
-                    home_path = astar(grid_data, (curr_row, curr_col), (start_row, start_col))
+                    home_path = None
                     if not home_path:
                         # start pose itself is lethal (e.g. robot started next to a wall) or cut off:
                         # go to the reachable cell nearest to it, if that is within HOME_NEAR_M
@@ -1038,8 +939,122 @@ class navigationControl(Node):
             elif self.state == RobotState.CUSTOM_TASK:
                 self.custom_task()
 
-            rate.sleep()     # CHANGED: one sleep per loop for every state (some branches used to spin without sleeping)
+            rate.sleep()
+            
+            
+        except Exception as e:
+            import traceback
+            print(f"[CRASH] exp() died: {e}\n{traceback.format_exc()}", flush=True)     # CHANGED: one sleep per loop for every state (some branches used to spin without sleeping)
 
+
+
+    def battery_callback(self, msg):
+        pct = float(msg.percentage)
+        # Handle topics that publish 0..100 instead of 0.0..1.0
+        if pct > 1.0:
+            pct /= 100.0
+        if math.isfinite(pct):
+            self.battery_pct = max(0.0, min(1.0, pct))
+
+    def battery_ready_to_start(self):
+        """Topic check at startup before allowing exploration to begin."""
+        if self.battery_pct is None:
+            return False
+        if self.battery_pct < MIN_START_BATTERY:
+            self.get_logger().warn(
+                f"[BATTERY] Too low to start ({self.battery_pct * 100:.1f}% < {MIN_START_BATTERY * 100:.0f}%)"
+            )
+            return False
+        return True
+
+    def trigger_return_home(self, reason):
+        """Shared safe transition used by both time_check() and battery_check()."""
+        self.get_logger().warn(f"[SAFETY RETURN] {reason} -> RETURNING_HOME")
+        self.returning_home = False
+        self.stop_robot()
+        if self.state == RobotState.RECOVERY:
+            self.resume_state = RobotState.RETURNING_HOME
+        else:
+            self.path = None
+            self.state = RobotState.RETURNING_HOME
+
+    def time_check(self):
+        if self.mission_t0 is None or self.time_return:
+            return
+        if self.state in (RobotState.RETURNING_HOME, RobotState.MISSION_COMPLETE):
+            return
+
+        now = time.time()
+        if now - self.last_time_check < TIME_CHECK_PERIOD:
+            return
+        self.last_time_check = now
+
+        elapsed = now - self.mission_t0
+        remaining = MISSION_TIME_LIMIT - elapsed
+        dist_home = math.hypot(self.x - self.initial_pose[0], self.y - self.initial_pose[1])
+        est_return_s = RETURN_TIME_SAFETY * (dist_home / max(MIN_RETURN_SPEED, speed * 0.6))
+
+        if remaining <= est_return_s:
+            self.time_return = True
+            self.trigger_return_home(
+                f"time limit: {elapsed / 60:.1f} min elapsed, ~{est_return_s:.0f}s needed for {dist_home:.1f} m"
+            )
+
+    def battery_check(self):
+        if self.battery_pct is None or self.battery_return:
+            return
+        if self.state in (RobotState.RETURNING_HOME, RobotState.MISSION_COMPLETE):
+            return
+
+        now = time.time()
+        if now - self.last_battery_check < BATTERY_CHECK_PERIOD:
+            return
+        self.last_battery_check = now
+
+        dist_home = math.hypot(self.x - self.initial_pose[0], self.y - self.initial_pose[1])
+        needed = RETURN_BATTERY_PCT + BATTERY_SAFETY_MARGIN + (dist_home * BATTERY_BURN_PER_M)
+
+        if self.battery_pct <= needed:
+            self.battery_return = True
+            self.trigger_return_home(
+                f"battery low: {self.battery_pct * 100:.1f}% <= {needed * 100:.1f}% needed for {dist_home:.1f} m"
+            )
+
+
+
+    def entry_step(self):
+        if self.entry_t0 is None:
+            self.entry_t0 = time.time()
+
+        # Timeout fallback
+        if time.time() - self.entry_t0 > ENTRY_TIMEOUT:
+            self.get_logger().warn("[ENTRY] timeout -> starting exploration here")
+            self.entry_gate = (self.x, self.y, self.initial_yaw)
+            self.entered = True
+            self.stop_robot()
+            return
+
+        # How far forward we have moved along the initial heading
+        dx = self.x - self.initial_pose[0]
+        dy = self.y - self.initial_pose[1]
+        dist_fwd = dx * math.cos(self.initial_yaw) + dy * math.sin(self.initial_yaw)
+
+        if dist_fwd >= ENTRY_DIST:
+            self.stop_robot()
+            self.entry_gate = (self.x, self.y, self.initial_yaw)
+            self.entered = True
+            print(f"[ENTRY] Entered! Blocking frontiers behind ({self.x:.2f}, {self.y:.2f})")
+            return
+
+        # LiDAR safety check (same as follow_path)
+        if scan_sector_min(self.scan_data, 0.0, TRIG_ARC) < TRIG_R:
+            self.enter_recovery("obstacle ahead during entry")
+            return
+
+        # Drive straight along initial_yaw
+        err = _pp_wrap(self.initial_yaw - self.yaw)
+        w = max(-PP_W_MAX, min(PP_W_MAX, 1.5 * err))
+        self.publish_vw(speed, w)
 
     # ------------------------------------------------------------------
     #  NEW helpers
@@ -1067,11 +1082,13 @@ class navigationControl(Node):
     def cell_to_world(self, r, c):
         return (c + 0.5) * self.resolution + self.originX, (r + 0.5) * self.resolution + self.originY
 
-    def publish_vw(self, v, w):
-        twist = Twist()
-        twist.linear.x = float(v)
-        twist.angular.z = float(w)
-        self.publisher.publish(twist)
+    def publish_vw(self, v, w, vy=0.0):
+        cmd = Twist()
+        cmd.linear.x = float(v)
+        cmd.linear.y = float(vy)
+        cmd.angular.z = float(w)
+       
+        self.publisher.publish(cmd)   #
 
     def update_stuck(self, v_cmd):
         """True if the robot has been told to drive forward for STUCK_TIME without moving STUCK_DIST."""
@@ -1088,7 +1105,7 @@ class navigationControl(Node):
     def follow_path(self):
         """Shared by TRACKING and RETURNING_HOME. Returns "arrived", "recovery", "replan" or "ok"."""
         end = self.path[-1]
-        if abs(self.x - end[0]) < target_error and abs(self.y - end[1]) < target_error:
+        if math.hypot(self.x - end[0], self.y - end[1]) < target_error:
             self.stop_robot()
             return "arrived"
 
@@ -1181,14 +1198,9 @@ class navigationControl(Node):
                 self.stop_robot()
                 return
             away = _pp_wrap(a + math.pi)                      # direction away from the obstacle
-            if abs(away) < math.radians(60):                  # away is roughly ahead -> drive forward
-                v, w = REC_V, 1.5 * away
-            elif abs(away) > math.radians(120) and \
-                    scan_sector_min(self.scan_data, math.pi, math.radians(35)) > TRIG_R * 0.8:
-                v, w = -REC_V, 1.5 * _pp_wrap(away - math.pi)  # away is behind and rear is clear -> reverse
-            else:
-                v, w = 0.0, math.copysign(REC_W, away)        # turn until "away" is ahead or behind
-            self.publish_vw(v, max(-REC_W, min(REC_W, w)))
+            vx = REC_V * math.cos(away)
+            vy = REC_V * math.sin(away)
+            self.publish_vw(vx, 0.0, vy)
             return
 
         # ---- MAP phase: get out of the lethal inflation if still inside it
@@ -1230,15 +1242,28 @@ class navigationControl(Node):
         self.map_data = msg            # CHANGED: unpacked in _load_map() by the planning thread
 
     def odom_callback(self,msg):
-        self.x = msg.pose.pose.position.x
-        self.y = msg.pose.pose.position.y
-        self.yaw = euler_from_quaternion(msg.pose.pose.orientation.x,msg.pose.pose.orientation.y,
-        msg.pose.pose.orientation.z,msg.pose.pose.orientation.w)
-        self.odom_data = msg           # set last, so x/y/yaw exist once the loop sees odom_data
+        self.odom_data = msg           
+ 
 
-        if self.initial_pose is None:
-            self.initial_pose = (self.x, self.y)
-            self.get_logger().info(f"Recorded Start Pose: x={self.x:.2f}, y={self.y:.2f}")
+    def update_pose_from_tf(self):
+        try:
+            t = self.tf_buffer.lookup_transform(
+                'map',
+                'base_link',
+                rclpy.time.Time()
+            )
+            self.x = t.transform.translation.x
+            self.y = t.transform.translation.y
+            q = t.transform.rotation
+            self.yaw = euler_from_quaternion(q.x, q.y, q.z, q.w)
+            self.pose_ready = True
+            if self.initial_pose is None:
+                self.initial_pose = (self.x, self.y)
+                self.initial_yaw=self.yaw
+                print(f"[INFO] Start pose recorded (map frame) and yaw : ({self.x:.2f}, {self.y:.2f},({self.yaw:.2f}))")
+            return True
+        except TransformException:
+            return False
 
     def mission_complete_callback(self,msg):
         self.Mission_complete= msg.status
@@ -1248,81 +1273,13 @@ class navigationControl(Node):
         twist.linear.x = 0.0
         twist.angular.z = 0.0
         self.publisher.publish(twist)
+ 
+ 
+     
 
-    # ------------------------------------------------------------------
-    #  NEW: room task (CUSTOM_TASK): go to the room centre, turn 360 deg, back to EXPLORING
-    # # ------------------------------------------------------------------
-    # def start_room_task(self, centre):
-    #     for rec in self.room_attempts:
-    #         if math.hypot(centre[0] - rec[0], centre[1] - rec[1]) < ROOM_VISITED_R:
-    #             rec[2] += 1
-    #             n = rec[2]
-    #             break
-    #     else:
-    #         self.room_attempts.append([centre[0], centre[1], 1])
-    #         n = 1
-    #     if n >= ROOM_MAX_ATTEMPTS:
-    #         self.rooms_done.append(centre)          # last try: never pick this room again
-    #     self.get_logger().info(f"[ROOM] room found, centre ({centre[0]:.2f},{centre[1]:.2f}), try {n}")
-    #     self.room_centre = centre
-    #     self.room_phase = "GOTO"
-    #     self.path = None
-    #     _pp["v"] = 0.0
-    #     self.stop_robot()
-    #     self.state = RobotState.CUSTOM_TASK
-
-    # def finish_room_task(self, ok):
-    #     self.stop_robot()
-    #     if ok:
-    #         self.rooms_done.append(self.room_centre)
-    #         self.get_logger().info(f"[ROOM] done at ({self.room_centre[0]:.2f},{self.room_centre[1]:.2f}) -> EXPLORING")
-    #     else:
-    #         self.get_logger().warn("[ROOM] could not reach the room centre -> EXPLORING")
-    #     self.path = None
-    #     self.room_phase = None
-    #     self.state = RobotState.EXPLORING
-
-    # def custom_task(self):
-    #     if self.room_phase == "GOTO":
-    #         if self.path is None:
-    #             curr_row, curr_col = self.world_to_cell(self.x, self.y)
-    #             goal_row, goal_col = self.world_to_cell(*self.room_centre)
-    #             cm = inflate_costmap_gradient(self.grid, self.resolution)
-    #             self.costmap = cm.copy()
-    #             cm[curr_row][curr_col] = 0
-    #             cm[cm < 0] = 100
-    #             cells = astar(cm, (curr_row, curr_col), (goal_row, goal_col))
-    #             if not cells or len(cells) < 2:
-    #                 if cells and len(cells) == 1:              # already on the centre cell
-    #                     self.room_phase, self.spin_acc, self.spin_last = "SPIN", 0.0, self.yaw
-    #                     return
-    #                 return self.finish_room_task(False)
-    #             self.path = smooth_checked([self.cell_to_world(r, c) for r, c in cells], cm,
-    #                                        self.resolution, self.originX, self.originY, 3)
-    #             self.i = 0
-    #             self.stuck_anchor = None
-    #             self.last_path_check = time.time()
-    #             self.publish_path(self.path)
-
-    #         result = self.follow_path()                         # same safety checks / recovery as TRACKING
-    #         if result == "arrived":
-    #             self.get_logger().info("[ROOM] at centre, turning 360 deg")
-    #             self.room_phase, self.spin_acc, self.spin_last = "SPIN", 0.0, self.yaw
-    #         elif result == "replan":
-    #             self.path = None
-    #         # "recovery": follow_path already switched to RECOVERY, which resumes EXPLORING;
-    #         # the room is found again by check_room (up to ROOM_MAX_ATTEMPTS tries)
-
-    #     elif self.room_phase == "SPIN":
-    #         self.spin_acc += abs(_pp_wrap(self.yaw - self.spin_last))
-    #         self.spin_last = self.yaw
-    #         if self.spin_acc >= 2 * math.pi:
-    #             return self.finish_room_task(True)
-    #         self.publish_vw(0.0, ROOM_SPIN_W)
-
-    #     else:
-    #         self.stop_robot()
-    #         self.state = RobotState.EXPLORING
+    def custom_task(self):
+    #add if needed
+        self.state = RobotState.EXPLORING
 
     def publish_costmap(self, costmap_grid):
         if costmap_grid is None or not hasattr(self, 'resolution'):
